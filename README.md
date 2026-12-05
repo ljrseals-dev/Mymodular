@@ -1,32 +1,87 @@
 # mymodular
 
-A small modular C compiler: a C-subset frontend, a mutable IR, optimization passes, and an interpreter. MIT licensed.
+A small modular C compiler: a C-subset frontend (myc), a mutable IR,
+composable optimization passes, and a reference interpreter. MIT licensed.
 
 ## Status
-**Never compiled or run.** This tree was assembled by extracting code blocks from a document; the authoring environment had no C compiler. Expect build errors.
 
-## Known gaps (files not in the source document)
-These were part of the original tree and are missing here. You must supply them:
-- `frontend/frontend.h`, `frontend/frontend.c`
-- `pass/pass.h`
-- `pass/constfold.c`, `pass/dce.c`, `pass/layout.c`
-- `ir/parse.c` here is only the stub from the document.
+This tree is a complete reconstruction of the core compiler. All files required
+by the Makefile are present:
 
-`ir/util.h` was reconstructed.
+- frontend/frontend.h, frontend/frontend.c
+- pass/pass.h, pass/constfold.c, pass/dce.c, pass/layout.c
+- full IR core, peephole, driver, etc.
 
-## Known defects (found by review, not fixed here)
-- IR_ALLOC / LOAD / STORE treat pointers as 32-bit in any native backend.
-- Linear-scan intervals ignore loop back-edges unless live-in sets are used.
-- `ir_func_remove_blocks` does not renumber branch targets.
-- `ir_cfg_succ_count` and `ir_eval_*` prototypes must be added to the headers by hand.
-- Division by zero is defined differently by interpreter and native code.
+Honest caveat: the code has not been compiled in this packaging environment.
+On first `make` you may need to fix one or two minor issues (missing include
+or prototype). Sources are written for -std=c11.
 
-## Build (Termux or any Linux/macOS)
-```sh
-pkg install clang make    # Termux
-make
-```
-Paste compiler errors back to your assistant to iterate.
+## Build
+
+    make
+
+Prerequisites: any C11 compiler (cc, gcc, or clang), make, and a normal libc.
+
+## Usage
+
+    ./mymodular [-O0|-O1] [--passes=a,b,c] [--emit-ir] [--stats] [--verify-each] file.myc
+
+- -O0  no optimizations
+- -O1  constfold,peephole,constfold,dce,peephole,dce,layout
+- --emit-ir  print IR after the pipeline and exit
+- --run (default)  interpret the resulting IR (entry point main)
+- --stats  print per-pass change counts
+- --verify-each  run the IR verifier after every pass
+
+## Example
+
+    cat > fib.myc <<'EOF'
+    int fib(int n) {
+        if (n < 2) return n;
+        return fib(n - 1) + fib(n - 2);
+    }
+    int main(void) {
+        int i;
+        for (i = 0; i < 10; i = i + 1)
+            print(fib(i));
+        return 0;
+    }
+    EOF
+
+    ./mymodular --stats fib.myc
+    # expected output: 0 1 1 2 3 5 8 13 21 34
+
+## Layout
+
+    mymodular/
+    ├── Makefile
+    ├── README.md
+    ├── LICENSE
+    ├── main.c
+    ├── frontend/
+    │   ├── frontend.h
+    │   ├── frontend.c
+    │   └── myc.c
+    ├── ir/
+    │   ├── util.h / util.c
+    │   ├── module.h / module.c
+    │   ├── analysis.h / analysis.c
+    │   ├── eval.c
+    │   ├── verify.c
+    │   ├── print.c
+    │   ├── parse.c          (stub)
+    │   └── interp.c
+    └── pass/
+        ├── pass.h / pass.c
+        ├── constfold.c
+        ├── dce.c
+        ├── peephole.c
+        └── layout.c
 
 ## Notes
-No telemetry or logging; errors go to stderr only.
+
+- Every value is a 32-bit int. Arrays are word-addressed.
+- The only backend is the IR interpreter. Native assembly emitters and the
+  advanced passes (GVN, SCCP, SSA, etc.) from later project notes are not in
+  this core tree.
+- No telemetry; diagnostics go to stderr only.

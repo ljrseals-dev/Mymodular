@@ -96,4 +96,8 @@ int  ir_parse_module(const char *src, ir_module_t *m, char *err, size_t errsz);
 /* interpreter (used as reference "backend") */
 int ir_run_module(ir_module_t *m, const char *entry);
 
+/* constant evaluation helpers (shared by constfold and interpreter) */
+int     ir_eval_binop(ir_opcode_t op, int32_t a, int32_t b, int32_t *r);
+int32_t ir_eval_unop(ir_opcode_t op, int32_t a);
+
 #endif
