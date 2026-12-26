@@ -1,0 +1,211 @@
+diff -ruN -x '*.o' -x mymodular /tmp/mm-orig/Makefile ./Makefile
+--- /tmp/mm-orig/Makefile	2026-12-26 21:53:55.354033286 +0000
++++ ./Makefile	2026-12-26 21:54:06.041693721 +0000
+@@ -17,3 +17,8 @@
+ 	rm -f $(OBJS) mymodular
+ 
+ .PHONY: clean
++
++test: mymodular
++	sh tests/run.sh
++
++.PHONY: test
+diff -ruN -x '*.o' -x mymodular /tmp/mm-orig/frontend/myc.c ./frontend/myc.c
+--- /tmp/mm-orig/frontend/myc.c	2026-12-26 21:53:55.354251853 +0000
++++ ./frontend/myc.c	2026-12-26 21:54:59.112175380 +0000
+@@ -31,6 +31,7 @@
+     char *isvar;
+     int isvar_cap;
+     int brk[64], cont[64], nloop;
++    int depth;              /* parser recursion depth */
+     jmp_buf jb;
+     char *err;
+     size_t errsz;
+@@ -131,8 +132,14 @@
+ static int new_block(P *p) { return ir_func_new_block(p->fn); }
+ 
+ static ir_val_t parse_expr(P *p);
++#define MAX_NEST 1000
++static void enter(P *p) { if (++p->depth > MAX_NEST) error(p, "nesting too deep"); }
+ 
++static ir_val_t primary_body(P *p);
+ static ir_val_t parse_primary(P *p) {
++    enter(p); ir_val_t v = primary_body(p); p->depth--; return v;
++}
++static ir_val_t primary_body(P *p) {
+     if (p->tk == T_NUM) { int32_t v = p->num; advance(p); return vimm(v); }
+     if (p->tk == T_LP) { advance(p); ir_val_t v = parse_expr(p); expect(p, T_RP, ")"); return v; }
+     if (p->tk == T_MINUS) { advance(p); ir_val_t v = parse_primary(p); int r = new_vreg(p); emit(p, (ir_instr_t){.op=IR_NEG,.a=v,.dst=r,.target={-1,-1}}); return vreg(r); }
+@@ -143,7 +150,7 @@
+         if (p->tk == T_LP) {
+             advance(p);
+             ir_val_t args[16]; int n = 0;
+-            if (p->tk != T_RP) { do { args[n++] = parse_expr(p); } while (accept(p, T_COMMA)); }
++            if (p->tk != T_RP) { do { if (n == 16) error(p, "too many arguments (max 16)"); args[n++] = parse_expr(p); } while (accept(p, T_COMMA)); }
+             expect(p, T_RP, ")");
+             int r = new_vreg(p);
+             ir_instr_t ci = ir_mk_call(name, args, n); ci.dst = r;
+@@ -254,7 +261,11 @@
+ 
+ static void parse_assign(P *p, int lhs_vreg, int lhs_is_array, int lhs_array_vreg);
+ 
++static ir_val_t expr_body(P *p);
+ static ir_val_t parse_expr(P *p) {
++    enter(p); ir_val_t v = expr_body(p); p->depth--; return v;
++}
++static ir_val_t expr_body(P *p) {
+     /* lookahead for assignment: ID [ '=' expr ] */
+     if (p->tk == T_ID) {
+         /* we need to see if next is '=' or compound op or '[' */
+@@ -345,7 +356,11 @@
+     expect(p, T_SEMI, ";");
+ }
+ 
++static void stmt_body(P *p);
+ static void parse_stmt(P *p) {
++    enter(p); stmt_body(p); p->depth--;
++}
++static void stmt_body(P *p) {
+     if (p->tk == T_INT) { parse_decl(p); return; }
+     if (p->tk == T_LC) {
+         advance(p);
+diff -ruN -x '*.o' -x mymodular /tmp/mm-orig/ir/interp.c ./ir/interp.c
+--- /tmp/mm-orig/ir/interp.c	2026-12-26 21:53:55.354533889 +0000
++++ ./ir/interp.c	2026-12-26 21:54:59.112455319 +0000
+@@ -7,6 +7,8 @@
+ static int32_t next_heap;
+ static int32_t g_regs[256];
+ static int g_return_value;
++static int g_depth;
++#define MAX_CALL_DEPTH 1000
+ 
+ static int32_t ev(ir_val_t v) { return v.kind == VAL_REG ? g_regs[v.v & 255] : v.v; }
+ 
+@@ -47,7 +49,9 @@
+                 int32_t argv[16] = {0};
+                 for (int k = 0; k < in->nargs && k < 16; k++) argv[k] = ev(in->args[k]);
+                 int32_t saved[256]; memcpy(saved, g_regs, sizeof g_regs);
++                if (++g_depth > MAX_CALL_DEPTH) { fprintf(stderr, "interp: call depth limit %d reached\n", MAX_CALL_DEPTH); exit(1); }
+                 int ok = exec_func(callee, argv, in->nargs);
++                g_depth--;
+                 memcpy(g_regs, saved, sizeof g_regs);
+                 (void)ok;
+                 if (in->dst >= 0) g_regs[in->dst & 255] = g_return_value;
+@@ -69,6 +73,9 @@
+ 
+ int ir_run_module(ir_module_t *m, const char *entry) {
+     g_module = m;
++    g_depth = 0;
++    for (int f = 0; f < m->nfuncs; f++) /* more registers would silently alias */
++        if (m->funcs[f]->nvregs > 256) { fprintf(stderr, "interp: %s needs more than 256 registers\n", m->funcs[f]->name); return 1; }
+     next_heap = 0;
+     ir_func_t *fn = ir_module_find(m, entry);
+     if (!fn) { fprintf(stderr, "no entry function '%s'\n", entry); return 1; }
+diff -ruN -x '*.o' -x mymodular /tmp/mm-orig/ir/module.c ./ir/module.c
+--- /tmp/mm-orig/ir/module.c	2026-12-26 21:53:55.354576672 +0000
++++ ./ir/module.c	2026-12-26 21:54:37.797135809 +0000
+@@ -135,22 +135,23 @@
+ }
+ 
+ void ir_func_remove_blocks(ir_func_t *fn, const char *kill) {
+-    int w = 0;
+-    for (int b = 0; b < fn->nblocks; b++) {
+-        if (!kill[b]) { fn->blocks[w++] = fn->blocks[b]; continue; }
++    int old_n = fn->nblocks, w = 0;
++    int *map = xmalloc(sizeof(int) * (old_n ? old_n : 1)); /* old index -> new index */
++    for (int b = 0; b < old_n; b++) {
++        if (!kill[b]) { map[b] = w; fn->blocks[w++] = fn->blocks[b]; continue; }
++        map[b] = 0; /* only dead code after a terminator can still name it */
+         ir_block_t *blk = fn->blocks[b];
+         for (int i = 0; i < blk->n; i++) { free(blk->ins[i].callee); free(blk->ins[i].args); }
+         free(blk->ins); free(blk);
+     }
+     fn->nblocks = w;
+-    /* drop branches that now point at removed blocks */
+-    for (int b = 0; b < fn->nblocks; b++) for (int i = 0; i < fn->blocks[b]->n; i++) {
++    for (int b = 0; b < w; b++) for (int i = 0; i < fn->blocks[b]->n; i++) {
+         ir_instr_t *in = &fn->blocks[b]->ins[i];
+-        if (in->op == IR_BR || in->op == IR_BRCOND) {
+-            if (in->target[0] >= fn->nblocks) in->target[0] = 0;
+-            if (in->target[1] >= fn->nblocks) in->target[1] = 0;
+-        }
++        if (in->op != IR_BR && in->op != IR_BRCOND) continue;
++        for (int k = 0; k < (in->op == IR_BR ? 1 : 2); k++)
++            if (in->target[k] >= 0 && in->target[k] < old_n) in->target[k] = map[in->target[k]];
+     }
++    free(map);
+ }
+ 
+ ir_func_t *ir_module_find(ir_module_t *m, const char *name) {
+diff -ruN -x '*.o' -x mymodular /tmp/mm-orig/pass/dce.c ./pass/dce.c
+--- /tmp/mm-orig/pass/dce.c	2026-12-26 21:53:55.355014518 +0000
++++ ./pass/dce.c	2026-12-26 21:54:06.035467628 +0000
+@@ -29,11 +29,12 @@
+     free(kill);
+ 
+     /* Local DCE: remove pure instructions whose result is never used */
+-    const ir_live_t *live = ir_get_live(fn);
+-    int words = live->words;
+     int again = 1;
+     while (again) {
+         again = 0;
++        /* fetch every round: ir_invalidate() below frees the previous result */
++        const ir_live_t *live = ir_get_live(fn);
++        int words = live->words;
+         for (int b = 0; b < fn->nblocks; b++) {
+             ir_block_t *blk = fn->blocks[b];
+             bits_t *cur = xmalloc(sizeof(bits_t) * words);
+diff -ruN -x '*.o' -x mymodular /tmp/mm-orig/tests/limits.sh ./tests/limits.sh
+--- /tmp/mm-orig/tests/limits.sh	1970-01-01 00:00:00.000000000 +0000
++++ ./tests/limits.sh	2026-12-26 21:55:09.946152876 +0000
+@@ -0,0 +1,12 @@
++# sourced by run.sh: hostile inputs must end with a message, never a memory error
++d=$(mktemp -d); t=$d/x.myc
++reject() { printf '%s' "$2" > "$t"; rc=0; out=$("$bin" -O1 "$t" 2>&1) || rc=$?
++  if [ "$rc" = 1 ] && echo "$out" | grep -q "$1" && ! echo "$out" | grep -q Sanitizer; then echo "ok   limit: $1"
++  else echo "FAIL limit: $1 (rc=$rc)"; fail=1; fi; }
++rep() { awk -v s="$1" -v n="$2" 'BEGIN{for(i=0;i<n;i++)printf "%s",s}'; }
++reject "nesting too deep" "int main(){ return $(rep '(' 100000)1; }"
++reject "nesting too deep" "int main(){ $(rep '{' 100000) }"
++reject "call depth limit" 'int f(){return f();} int main(){return f();}'
++reject "too many arguments" "int main(){ return f($(rep '1,' 40)1); }"
++reject "more than 256 registers" "int main(){ int x; x = 1; return x$(rep '+x' 400); }"
++rm -rf "$d"
+diff -ruN -x '*.o' -x mymodular /tmp/mm-orig/tests/opt.myc ./tests/opt.myc
+--- /tmp/mm-orig/tests/opt.myc	1970-01-01 00:00:00.000000000 +0000
++++ ./tests/opt.myc	2026-12-26 21:54:06.040559989 +0000
+@@ -0,0 +1,14 @@
++int add(int a, int b) { int unused = a * 7; return a + b; }
++int main(void) {
++    int a[4];
++    int i;
++    int s = 0;
++    for (i = 0; i < 4; i = i + 1) a[i] = add(i, 2 + 3);
++    for (i = 0; i < 4; i = i + 1) s = s + a[i];
++    if (0) print(999);
++    while (s > 20) { s = s - 1; }
++    add(1, 2);
++    print(s);
++    print(1 + 2 * 3);
++    return s;
++}
+diff -ruN -x '*.o' -x mymodular /tmp/mm-orig/tests/run.sh ./tests/run.sh
+--- /tmp/mm-orig/tests/run.sh	1970-01-01 00:00:00.000000000 +0000
++++ ./tests/run.sh	2026-12-26 21:54:59.119803078 +0000
+@@ -0,0 +1,16 @@
++#!/bin/sh
++# Build with memory and undefined-behaviour checks; -O0 and -O1 must agree.
++set -eu
++cd "$(dirname "$0")/.."
++bin=$(mktemp)
++cc -std=c11 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all -I. ir/*.c frontend/*.c pass/*.c main.c -o "$bin"
++export ASAN_OPTIONS=detect_leaks=0
++fail=0
++for f in tests/*.myc; do
++  r0=0; o0=$("$bin" -O0 --verify-each "$f" 2>&1) || r0=$?
++  r1=0; o1=$("$bin" -O1 --verify-each "$f" 2>&1) || r1=$?
++  if [ "$r0" = "$r1" ] && [ "$o0" = "$o1" ] && ! echo "$o1" | grep -qE 'Sanitizer|runtime error'; then echo "ok   $f"
++  else echo "FAIL $f (O0 rc=$r0, O1 rc=$r1)"; echo "$o1" | head -5; fail=1; fi
++done
++. tests/limits.sh
++rm -f "$bin"; exit $fail
